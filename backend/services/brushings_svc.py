@@ -39,14 +39,56 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['brush_no', 'cook_no', 'ends_n', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
+
+    # SR-嘉兴-二：起绪第一写口。BEGIN IMMEDIATE 立即拿写锁，
+    # 同一试煮锅/结案锅的并发起绪在此串行化，门闩判定与写入同事务，杜绝检查后插入竞态。
+    from services import reel_gate
+    conn = connect()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        cook_no = str(data["cook_no"])
+        reason = reel_gate.reelable_reason(reel_gate.cook_status_map(conn).get(cook_no))
+        if reason is not None:
+            # 试煮未结（或失败/缺票）：硬拦，索绪正式行零增，拦阻理由入审计旁证
+            conn.execute(
+                "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) "
+                "VALUES ('brushing_desk', NULL, 'block', ?, ?, ?)",
+                (f"索绪起绪拦阻：{reason}；cook_no={cook_no}；brush_no={data['brush_no']}",
+                 actor, now_iso()),
+            )
+            conn.commit()
+            raise ValueError(f"索绪起绪拦阻：{reason}")
+        # 同窗起绪只留单轨：同一煮茧票已存在索绪行则拒（结案锅并发双抢的第二路落锁后见行）
+        dup = conn.execute(
+            "SELECT id FROM brushing_desk WHERE cook_no=? LIMIT 1", (cook_no,)
+        ).fetchone()
+        if dup is not None:
+            conn.execute(
+                "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) "
+                "VALUES ('brushing_desk', ?, 'block', ?, ?, ?)",
+                (int(dup["id"]),
+                 f"索绪起绪拦阻：煮茧票 {cook_no} 已有索绪正式行，同窗只留单轨；brush_no={data['brush_no']}",
+                 actor, now_iso()),
+            )
+            conn.commit()
+            raise ValueError(f"索绪起绪拦阻：煮茧票 {cook_no} 已起绪，同窗只留单轨")
         cur = conn.execute(
             "INSERT INTO brushing_desk (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
-    audit("brushing_desk", item_id, "create", "索绪台写入", actor)
+        conn.execute(
+            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) "
+            "VALUES ('brushing_desk', ?, 'create', ?, ?, ?)",
+            (item_id, "索绪台写入", actor, now_iso()),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")

@@ -82,6 +82,32 @@ def search_keyword(kw: str) -> list[dict[str, Any]]:
     return [r for r in rows if kw in "|".join(str(v) for v in r.values())]
 
 
+def reelable_ticket_book(conn=None) -> dict[str, Any]:
+    """煮茧票可索夹（SR-嘉兴-二 甲案）：可索键的茧批切流账册。
+
+    索绪读引用只认本夹返回的可索集合；试煮未结/失败批剔出，拒回刷。
+    判定口径统一走 reel_gate，煮茧票与索绪册影子对账同源。
+    """
+    from services import reel_gate
+    own = conn is None
+    if own:
+        conn = connect()
+    try:
+        index = reel_gate.reelable_cook_index(conn)
+        shadow = reel_gate.shadow_audit(conn)
+    finally:
+        if own:
+            conn.close()
+    reelable = [r["cook_no"] for r in index if r["reelable"]]
+    return {
+        "title": "煮茧票可索夹",
+        "reelable_cook_nos": reelable,
+        "blocked": [{"cook_no": r["cook_no"], "status": r["status"], "reason": r["reason"]}
+                    for r in index if not r["reelable"]],
+        "shadow_audit": shadow,
+    }
+
+
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by: dict[str, int] = {}
